@@ -1,0 +1,5 @@
+# 開発・テスト用依存関係
+-r requirements.txt
+pytest==9.0.3
+pip-audit==2.10.1
+ruff==0.17.6

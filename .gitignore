@@ -1,8 +1,13 @@
-# Images and Database
+# Uploaded images and database
+images/
+images_old/
 image/
 img/
 img_old/
 db/
+*.db
+*.db-wal
+*.db-shm
 images.db
 
 # Python
@@ -10,14 +15,24 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv*/
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+.uv-cache/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Development
 .env
+.env.*
+!.env.example
 .flaskenv
 
 # OS generated files

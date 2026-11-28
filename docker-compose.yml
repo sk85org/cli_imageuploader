@@ -1,33 +1,69 @@
 services:
   app:
     build: .
-    restart: always
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    # Linux では .env の APP_UID / APP_GID をホストユーザーに合わせると
+    # bind mount の権限問題を避けられる（既定は 1000）。
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     environment:
-      - API_KEY=my-super-password
+      # 必須。.env（git 管理外）またはシェルの環境変数で設定する
+      API_KEY: "${API_KEY:?API_KEY を .env に設定してください}"
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-20}"
+      MAX_IMAGE_PIXELS: "${MAX_IMAGE_PIXELS:-50000000}"
+      ALLOW_SVG: "${ALLOW_SVG:-0}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      GUNICORN_WORKERS: "${GUNICORN_WORKERS:-2}"
+      GUNICORN_TIMEOUT: "${GUNICORN_TIMEOUT:-60}"
     volumes:
-      - ./app:/app
+      - ./app:/app:ro
       - ./images:/images
       - ./db:/db
+      - ./images_old:/images_old:ro
+    expose:
+      - "8000"
+    # Linux ホストで bind mount に書き込めない場合は、.env の
+    # APP_UID / APP_GID をホストに合わせるか、
+    # `sudo chown -R 1000:1000 images db` を実行してください。
 
   imaginary:
-    image: h2non/imaginary:latest
-    restart: always
-    volumes:
-      - ./images:/images
+    image: h2non/imaginary:1.2.4
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # URL からの取得（SSRF の原因）は有効にしない
+    command:
+      - "-disable-endpoints"
+      - "form,health"
+      - "-mount"
+      - "/images"
     environment:
-      PORT: 9000
-    command: -disable-endpoints form,health -mount /images  -enable-url-source -allowed-origins http://localhost
-    deploy:
-      replicas: 3
+      PORT: "9000"
+    volumes:
+      - ./images:/images:ro
+    expose:
+      - "9000"
 
   nginx:
-    image: nginx:latest
+    image: nginx:1.30.8-alpine
     depends_on:
-      - app
-      - imaginary
+      app:
+        condition: service_healthy
+      imaginary:
+        condition: service_started
     ports:
-      - '8587:80'
-    restart: always
-    volumes: 
-      - ./templates:/etc/nginx/templates
-      - ./nginx.conf:/etc/nginx/nginx.conf
+      - "${NGINX_BIND:-0.0.0.0}:8587:80"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./templates:/etc/nginx/templates:ro
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro

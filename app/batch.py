@@ -1,59 +1,112 @@
+"""既存画像の取り込みと DB 登録を行う移行バッチ。
+
+``images_old/``（Docker では ``/images_old``）の画像を ``images/`` にコピーし、
+``images/`` 内の画像を DB に登録する。何度実行しても重複登録しない。
+"""
+
+from __future__ import annotations
+
+import logging
 import os
-import sys
 import shutil
+from pathlib import Path
 
-# Compute the absolute path of the directory containing batch.py
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_DIR = os.path.dirname(BASE_DIR)
+import database
+from config import BASE_DIR, resolve_db_path, resolve_upload_dir
+from images import KNOWN_EXTENSIONS
 
-# Add the app directory to sys.path so we can import from main
-sys.path.append(BASE_DIR)
+logger = logging.getLogger(__name__)
 
-try:
-    from main import init_db, get_db, UPLOAD_DIST
-except ImportError as e:
-    print(f"Error: Could not import main. Details: {e}")
-    sys.exit(1)
 
-def main():
-    # 1. /images_old から /images (UPLOAD_DIST) へのコピー
-    # Docker環境では /images_old を、ローカル環境ではプロジェクトルート下の images_old を想定
-    img_old_dir = "/images_old" if os.path.exists("/images_old") else os.path.join(PROJECT_DIR, 'images_old')
-    
-    copy_count = 0
-    if os.path.exists(img_old_dir):
-        files = os.listdir(img_old_dir)
-        for f in files:
-            if f.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp')):
-                src = os.path.join(img_old_dir, f)
-                dst = os.path.join(UPLOAD_DIST, f)
-                # 上書きを防ぐため、存在しない場合のみコピー
-                if not os.path.exists(dst):
-                    shutil.copy2(src, dst)
-                    copy_count += 1
-        print(f"Copied {copy_count} images from '{img_old_dir}' to '{UPLOAD_DIST}'.")
-    else:
-        print(f"Directory '{img_old_dir}' not found. Skipping copy.")
+def resolve_legacy_dir() -> Path:
+    """旧画像ディレクトリの場所を返す。"""
+    docker_path = Path("/images_old")
+    if docker_path.is_dir():
+        return docker_path
+    return BASE_DIR / "images_old"
 
-    # 2. /images (UPLOAD_DIST) にある画像ファイル一覧をデータベースに登録
-    init_db()
-    conn = get_db()
-    cursor = conn.cursor()
 
-    reg_count = 0
-    if os.path.exists(UPLOAD_DIST):
-        files = os.listdir(UPLOAD_DIST)
-        for f in files:
-            if f.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp')):
-                cursor.execute('INSERT INTO image_collection (filename) VALUES (?)', (f,))
-                reg_count += 1
-        
-        conn.commit()
-        print(f"Successfully registered {reg_count} new images from '{UPLOAD_DIST}' into the database.")
-    else:
-        print(f"Directory '{UPLOAD_DIST}' not found. No files registered.")
+def _image_files(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    return sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file() and path.suffix.lower() in KNOWN_EXTENSIONS
+    )
 
-    conn.close()
+
+def copy_legacy_images(
+    source_dir: Path | str,
+    destination_dir: Path | str,
+) -> tuple[int, int]:
+    """旧ディレクトリから画像をコピーする。
+
+    既存ファイルは上書きしない。戻り値は ``(コピー件数, 失敗件数)``。
+    """
+    source = Path(source_dir)
+    destination = Path(destination_dir)
+
+    if not source.is_dir():
+        logger.info("移行元ディレクトリが見つかりません: %s", source)
+        return 0, 0
+
+    destination.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    failed = 0
+    for source_file in _image_files(source):
+        target_file = destination / source_file.name
+        if target_file.exists():
+            continue
+        try:
+            shutil.copy2(source_file, target_file)
+        except OSError:
+            failed += 1
+            logger.exception("画像のコピーに失敗しました: %s", source_file)
+        else:
+            copied += 1
+
+    return copied, failed
+
+
+def register_images(directory: Path | str, db_path: Path | str) -> int:
+    """ディレクトリ内の画像を DB に登録し、新規登録件数を返す。"""
+    filenames = [path.name for path in _image_files(Path(directory))]
+    if not filenames:
+        return 0
+    return database.add_images(db_path, filenames)
+
+
+def main() -> int:
+    """バッチ処理のエントリポイント。"""
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    upload_dir = resolve_upload_dir()
+    db_path = resolve_db_path()
+    legacy_dir = resolve_legacy_dir()
+
+    copied, failed = copy_legacy_images(legacy_dir, upload_dir)
+    logger.info(
+        "移行元 %s から %d 件コピーしました（失敗 %d 件）",
+        legacy_dir,
+        copied,
+        failed,
+    )
+
+    database.init_db(db_path)
+    registered = register_images(upload_dir, db_path)
+    logger.info(
+        "画像 %d 件を新規登録しました（保存先: %s / DB: %s）",
+        registered,
+        upload_dir,
+        db_path,
+    )
+
+    return 1 if failed else 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

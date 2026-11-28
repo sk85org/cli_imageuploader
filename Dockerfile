@@ -1,15 +1,30 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+# syntax=docker/dockerfile:1
+FROM ghcr.io/astral-sh/uv:0.9.20-python3.12-bookworm-slim
 
-# アプリケーションとデータのベースディレクトリを作成
-RUN mkdir -p /images /db /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    PYTHONPATH=/app \
+    HOME=/tmp
+
 WORKDIR /app
 
-# 依存パッケージをuvの驚異的な速度でシステムにインストール
-# (※もうpymongoやuWSGIは不要なため、純粋に必要なものだけにします)
-RUN uv pip install --system flask pillow gunicorn
+# 依存関係を先にインストールしてレイヤーキャッシュを効かせる
+COPY requirements.txt ./
+RUN uv pip install --system --no-cache -r requirements.txt
 
-# デフォルトのポート
-EXPOSE 80
+# データ用ディレクトリを非 root (UID/GID 1000) で書き込めるようにする
+RUN mkdir -p /images /db \
+    && chown -R 1000:1000 /images /db
 
-# 起動コマンド (環境変数API_KEYは docker run 時に -e API_KEY=xxx として渡す必要があります)
-CMD ["uv", "run", "gunicorn", "--bind", "0.0.0.0:80", "--workers", "4", "main:app"]
+COPY --chown=1000:1000 app/ ./
+
+USER 1000:1000
+
+ENV PORT=8000
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "healthcheck.py"]
+
+CMD ["gunicorn", "--config", "gunicorn.conf.py", "wsgi:app"]

@@ -1,73 +1,98 @@
 upstream imaginary_server {
     server imaginary:9000;
+    keepalive 16;
 }
 
-limit_req_zone $binary_remote_addr zone=zone:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=imaginary_limit:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=api_limit:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=api_upload_limit:10m rate=5r/s;
 
 server {
     listen       80;
     listen  [::]:80;
-    server_name  example.net;
-
-    #charset koi8-r;
-    #access_log  /var/log/nginx/host.access.log  main;
+    server_name  _;
 
     root   /usr/share/nginx/html;
     index  index.html index.htm;
-    
-    client_max_body_size 50M;
+
+    # アプリ側の MAX_UPLOAD_MB=20 (20 MiB) より少し余裕を持たせる。
+    # 20 MiB を超えるリクエストはアプリが JSON の 413 を返す。
+    client_max_body_size 21M;
+    client_header_timeout 10s;
+    send_timeout 60s;
+
+    # レート制限超過は 429 で返す（nginx の既定は 503）
+    limit_req_status 429;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+    add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
 
     location / {
-        proxy_pass    http://app:80/;
+        proxy_pass http://app:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
     }
+
+    # 検索・削除を含む API 全体のレート制限
+    location /api/ {
+        limit_req zone=api_limit burst=20;
+
+        proxy_pass http://app:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # アップロードはボディが大きいため、個別にレート制限し、
+    # 認証失敗時に nginx が巨大なボディをディスクへバッファリングしない。
+    location = /api/upload {
+        limit_req zone=api_upload_limit burst=10;
+
+        proxy_request_buffering off;
+        proxy_pass http://app:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # ブログ用の公開画像配信。認証は付けず、GET/HEAD とレート制限で保護する。
     location /imaginary/ {
-        limit_req zone=zone burst=100;
-        set $do_not_cache 1;
-        if ($args ~* "\.(jpg|jpeg|png|gif|css|js|ico)$") {
-                     set $do_not_cache 0;
-            }
+        limit_req zone=imaginary_limit burst=100;
 
-        proxy_no_cache $do_not_cache;
-        proxy_cache_bypass $do_not_cache;
-        
-        proxy_ignore_headers Cache-Control;
-        proxy_cache zone1;
-        proxy_cache_valid 200 302 30d;
-        #proxy_cache_valid 404 3m;
+        # 画像を変更するリクエストは受け付けない
+        limit_except GET HEAD {
+            deny all;
+        }
 
-        add_header X-Nginx-Cache $upstream_cache_status;
-        proxy_pass    http://imaginary_server/;
+        # 削除済みの画像が変換キャッシュから復活しないよう、応答はキャッシュしない
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+        add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # 公開画像配信に API キーは不要。誤って送られても変換サービスへ渡さない。
+        proxy_set_header X-API-Key "";
+        proxy_pass http://imaginary_server/;
     }
 
-    #error_page  404              /404.html;
-
-    # redirect server error pages to the static page /50x.html
-    #
     error_page   500 502 503 504  /50x.html;
     location = /50x.html {
         root   /usr/share/nginx/html;
     }
-
-    # proxy the PHP scripts to Apache listening on 127.0.0.1:80
-    #
-    #location ~ \.php$ {
-    #    proxy_pass   http://127.0.0.1;
-    #}
-
-    # pass the PHP scripts to FastCGI server listening on 127.0.0.1:9000
-    #
-    #location ~ \.php$ {
-    #    root           html;
-    #    fastcgi_pass   127.0.0.1:9000;
-    #    fastcgi_index  index.php;
-    #    fastcgi_param  SCRIPT_FILENAME  /scripts$fastcgi_script_name;
-    #    include        fastcgi_params;
-    #}
-
-    # deny access to .htaccess files, if Apache's document root
-    # concurs with nginx's one
-    #
-    #location ~ /\.ht {
-    #    deny  all;
-    #}
 }
